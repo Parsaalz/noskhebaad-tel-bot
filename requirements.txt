@@ -1,6 +1,8 @@
 httpx[socks]>=0.27
 python-dotenv>=1.0
 matplotlib>=3.8
+# Persian text in the report cards needs Pillow's raqm layout (libfribidi on Linux)
+Pillow>=10.1
 # only for auth.py (one-time Google sign-in)
 google-auth-oauthlib>=1.2
 requests[socks]>=2.31

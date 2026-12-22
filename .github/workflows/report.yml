@@ -35,6 +35,12 @@ jobs:
 
       - run: pip install --quiet -r requirements.txt
 
+      - name: Check Persian text shaping
+        run: |
+          python -c "from PIL import features; raise SystemExit(0 if features.check('raqm') else 1)" \
+            || { sudo apt-get update -qq && sudo apt-get install -y -qq libfribidi0; }
+          python -c "from PIL import features; assert features.check('raqm'), 'Pillow raqm unavailable'"
+
       - name: Update the Telegram report
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}

@@ -1,9 +1,9 @@
 """Keeps a live YouTube report in a Telegram channel:
-one overview message, plus one chart photo with analysis for each of the latest uploads (videos and Shorts).
+one overview message, plus one Persian report card (numbers table + charts) for each of the latest uploads.
 
     python bot.py            # update every INTERVAL_MINUTES (default 5)
     python bot.py --once     # update once and exit (this is what GitHub Actions runs)
-    python bot.py --dry-run  # print the texts and save the charts to preview/, post nothing
+    python bot.py --dry-run  # print the texts and save the cards to preview/, post nothing
 """
 
 from __future__ import annotations
@@ -23,7 +23,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 from dotenv import load_dotenv
 
-import charts
+import card
+import persian as fa
 from youtube import (
     ChannelStats,
     GoogleAuth,
@@ -38,20 +39,9 @@ from youtube import (
 BASE_DIR = Path(__file__).resolve().parent
 log = logging.getLogger("ytbot")
 
-TRAFFIC_FA = {
-    "SHORTS": "فید شورتس",
-    "YT_SEARCH": "سرچ یوتیوب",
-    "RELATED_VIDEO": "ویدیوهای پیشنهادی",
-    "BROWSE": "صفحه‌ی اصلی یوتیوب",
-    "SUBSCRIBER": "صفحه‌ی سابسکریپشن",
-    "NOTIFICATION": "نوتیفیکیشن",
-    "EXT_URL": "سایت‌ها و اپ‌های بیرونی",
-    "NO_LINK_OTHER": "مستقیم / نامشخص",
-    "PLAYLIST": "پلی‌لیست‌ها",
-    "YT_CHANNEL": "صفحه‌ی چنل",
-    "HASHTAGS": "صفحه‌ی هشتگ",
-    "END_SCREEN": "اند اسکرین",
-}
+NOTE_NO_AUTH = "برای آنالیتیکس یه بار ورود با گوگل لازمه (auth.py)."
+NOTE_FAILED = "آنالیتیکس یوتیوب این دفعه جواب نداد؛ آپدیت بعدی دوباره امتحان می‌شه."
+NOTE_NOT_READY = "یوتیوب آنالیتیکس رو حدود ۲ روز بعد از انتشار آماده می‌کنه."
 
 
 # ------------------------------------------------------------------ config
@@ -204,19 +194,10 @@ def _gone(exc: TelegramError) -> bool:
 
 
 def _delta(now: int | None, before: int | None) -> str:
-    """Change since the previous update, as an arrow (a leading +/- gets flipped in right-to-left text)."""
-    if now is None or before is None or now == before:
+    """Growth since the previous update. Only rises: YouTube sometimes corrects a count down a little."""
+    if now is None or before is None or now <= before:
         return ""
-    return f" ▲{now - before:,}" if now > before else f" ▼{before - now:,}"
-
-
-def _age(published: datetime, now: datetime) -> str:
-    minutes = max(0, int((now - published).total_seconds() // 60))
-    if minutes < 60:
-        return f"{minutes} دقیقه"
-    if minutes < 48 * 60:
-        return f"{minutes // 60} ساعت"
-    return f"{minutes // 1440} روز"
+    return f"  ▲{fa.num(now - before)}"
 
 
 def views_since(points: list[tuple[int, int]], seconds: int) -> int | None:
@@ -225,7 +206,7 @@ def views_since(points: list[tuple[int, int]], seconds: int) -> int | None:
         return None
     cutoff = points[-1][0] - seconds
     older = [views for ts, views in points if ts <= cutoff]
-    return points[-1][1] - older[-1] if older else None
+    return max(0, points[-1][1] - older[-1]) if older else None
 
 
 def format_header(
@@ -238,105 +219,66 @@ def format_header(
 ) -> str:
     esc = html.escape
     prev = prev_channel or {}
-    subs = "مخفی" if stats.subscribers is None else f"{stats.subscribers:,}"
+    subs = "مخفی" if stats.subscribers is None else fa.num(stats.subscribers)
+    deltas = [
+        _delta(stats.subscribers, prev.get("subscribers")),
+        _delta(stats.views, prev.get("views")),
+        _delta(stats.videos, prev.get("videos")),
+    ]
     lines = [
-        f"📊 <b>{esc(stats.title)}</b>",
-        f"🕐 آخرین آپدیت: {now:%Y-%m-%d  %H:%M}",
+        f"📊 <b>گزارش زنده‌ی کانال «{esc(stats.title)}»</b>",
+        f"🕐 آخرین آپدیت: ساعت {fa.digits(f'{now:%H:%M}')}  |  {fa.jdate(now.date(), year=True)}",
         "",
-        f"👥 مشترک‌ها: <b>{subs}</b>{_delta(stats.subscribers, prev.get('subscribers'))}",
-        f"👁 بازدید کل: <b>{stats.views:,}</b>{_delta(stats.views, prev.get('views'))}",
-        f"🎬 ویدیوها: <b>{stats.videos:,}</b>{_delta(stats.videos, prev.get('videos'))}",
+        "<blockquote><b>📌 کل کانال</b>",
+        f"👥 مشترک: <b>{subs}</b>{deltas[0]}",
+        f"👁 بازدید: <b>{fa.num(stats.views)}</b>{deltas[1]}",
+        f"🎬 ویدیو: <b>{fa.num(stats.videos)}</b>{deltas[2]}</blockquote>",
     ]
 
     if period:
+        lost = f"  (لغو: {fa.num(period.subs_lost)})" if period.subs_lost else ""
         lines += [
             "",
-            f"📈 <b>آنالیتیکس {period.days} روز اخیر</b>",
-            f"👁 بازدید: {period.views:,}",
-            f"⏳ زمان تماشا: {period.minutes_watched / 60:,.1f} ساعت",
-            f"⌛ میانگین مدت تماشا: {charts.clock(period.avg_view_duration)}",
-            f"➕ مشترک جدید: {period.subs_gained:,}  ·  ➖ لغو اشتراک: {period.subs_lost:,}",
-            f"👍 لایک: {period.likes:,}  ·  💬 کامنت: {period.comments:,}  ·  🔁 اشتراک‌گذاری: {period.shares:,}",
+            f"<blockquote><b>📈 {fa.num(period.days)} روز اخیر</b>",
+            f"👁 بازدید: <b>{fa.num(period.views)}</b>",
+            f"⏳ زمان تماشا: <b>{fa.watch_time(period.minutes_watched)}</b>",
+            f"⌛ میانگین هر بازدید: <b>{fa.clock(period.avg_view_duration)}</b>",
+            f"➕ مشترک جدید: <b>{fa.num(period.subs_gained)}</b>{lost}",
+            f"👍 لایک: <b>{fa.num(period.likes)}</b>",
+            f"💬 کامنت: <b>{fa.num(period.comments)}</b>",
+            f"🔁 اشتراک‌گذاری: <b>{fa.num(period.shares)}</b></blockquote>",
         ]
     elif period_failed:
-        lines += ["", "⚠️ آنالیتیکس چنل این دفعه در دسترس نبود."]
+        lines += ["", "⚠️ آنالیتیکس کانال این دفعه در دسترس نبود."]
 
     gains = [(views_since(history.get(v.id, []), 3600), v) for v in stats.recent]
     gains = [(g, v) for g, v in gains if g]
     if gains:
         best_gain, best = max(gains, key=lambda pair: pair[0])
-        lines += ["", f"🔥 داغ‌ترین در ساعت اخیر: {esc(best.title[:60])} ({best_gain:,} بازدید)"]
-
-    if stats.recent:
-        lines += ["", f"👇 {len(stats.recent)} ویدیو و شورت آخر، با نمودار و تحلیل، در پیام‌های بعدی."]
-    if prev:
-        lines.append("<i>▲▼ تغییر نسبت به آپدیت قبلی</i>")
-    return "\n".join(lines)
-
-
-def format_caption(
-    position: int,
-    video: Video,
-    va: VideoAnalytics | None,
-    va_failed: bool,
-    points: list[tuple[int, int]],
-    now: datetime,
-) -> str:
-    esc = html.escape
-    title = video.title if len(video.title) <= 90 else video.title[:89] + "…"
-    published = video.published_at.astimezone(now.tzinfo)
-    kind = "🩳 شورت" if video.is_short else "📺 ویدیو"
-    before = points[-2][1] if len(points) >= 2 else None
-
-    lines = [
-        f"<b>{position}. {esc(title)}</b>",
-        f"{kind}  ·  ⏱ {charts.clock(video.duration)}  ·  📅 {published:%Y-%m-%d} ({_age(published, now)} پیش)",
-        "",
-        f"👁 بازدید: <b>{video.views:,}</b>{_delta(video.views, before)}",
-    ]
-    reactions = []
-    if video.likes is not None:
-        rate = f"  ·  نرخ لایک {video.likes / video.views:.1%}" if video.views else ""
-        reactions.append(f"👍 لایک: {video.likes:,}{rate}")
-    if video.comments is not None:
-        reactions.append(f"💬 کامنت: {video.comments:,}")
-    lines += reactions
-
-    speed = []
-    hour, day = views_since(points, 3600), views_since(points, 86400)
-    if hour is not None:
-        speed.append(f"{hour:,} در ساعت اخیر")
-    if day is not None:
-        speed.append(f"{day:,} در 24 ساعت اخیر")
-    if speed:
-        lines.append("⚡️ بازدید تازه: " + "  ·  ".join(speed))
-
-    if va and (va.views or va.daily):
-        through = f" (تا {va.through:%Y-%m-%d})" if va.through else ""
-        avg = f"⌛ میانگین تماشا: {charts.clock(va.avg_view_duration)}"
-        if va.avg_view_percent is not None:
-            avg += f" ({va.avg_view_percent:.0f}% از ویدیو)"
         lines += [
             "",
-            f"📊 <b>آنالیتیکس</b>{through}",
-            f"⏳ زمان تماشا: {va.minutes_watched / 60:,.1f} ساعت",
-            avg,
-            f"➕ مشترک جذب‌شده: {va.subs_gained:,}  ·  ➖ لغو اشتراک: {va.subs_lost:,}",
-            f"🔁 اشتراک‌گذاری: {va.shares:,}",
+            "🔥 <b>داغ‌ترین در ساعت اخیر</b>",
+            f"«{esc(fa.title(best.title, 55))}» با <b>{fa.num(best_gain)}</b> بازدید",
         ]
-        total = sum(v for _, v in va.traffic)
-        if total:
-            source, views = va.traffic[0]
-            name = TRAFFIC_FA.get(source, charts.traffic_name(source))
-            lines.append(f"🚦 بیشترین بازدید از: {name} ({views / total:.0%})")
-    elif va:
-        lines += ["", "📊 آنالیتیکس هنوز داده‌ای نداره (یوتیوب حدود ۲ روز عقبه)."]
-    elif va_failed:
-        lines += ["", "⚠️ آنالیتیکس این ویدیو این دفعه در دسترس نبود."]
 
-    link = f"https://youtube.com/shorts/{video.id}" if video.is_short else f"https://youtu.be/{video.id}"
-    lines += ["", f'🔗 <a href="{link}">دیدن در یوتیوب</a>']
+    if stats.recent:
+        lines += ["", f"👇 کارت {fa.num(len(stats.recent))} ویدیوی آخر، با جدول و نمودار، در پیام‌های بعدی"]
+    if any(deltas):
+        lines.append("<i>▲ یعنی افزایش نسبت به آپدیت قبلی</i>")
     return "\n".join(lines)
+
+
+def format_caption(position: int, video: Video, now: datetime) -> str:
+    """Short on purpose: the numbers and charts are in the card image above it."""
+    esc = html.escape
+    kind = "🩳 شورت" if video.is_short else "📺 ویدیو"
+    published = video.published_at.astimezone(now.tzinfo)
+    link = f"https://youtube.com/shorts/{video.id}" if video.is_short else f"https://youtu.be/{video.id}"
+    return "\n".join([
+        f"<b>{fa.num(position)}. {esc(fa.title(video.title, 90))}</b>",
+        f"{kind}  |  {fa.ago(published, now)}  |  👁 <b>{fa.num(video.views)}</b> بازدید",
+        f'🔗 <a href="{link}">دیدن در یوتیوب</a>',
+    ])
 
 
 def load_state(path: Path) -> dict:
@@ -393,17 +335,21 @@ class Reporter:
 
         items = []
         for position, video in enumerate(stats.recent, 1):
-            va, va_failed, note = None, False, "Needs a Google sign-in (auth.py)."
+            va, note = None, NOTE_NO_AUTH
             if self.analytics:
                 try:
                     va = self.analytics.video(video)
+                    note = NOTE_NOT_READY
                 except (YouTubeError, httpx.HTTPError) as exc:
                     log.warning("analytics for %s failed: %s", video.id, exc)
-                    va_failed, note = True, "YouTube Analytics unavailable this time."
+                    note = NOTE_FAILED
             points = history[video.id]
-            caption = format_caption(position, video, va, va_failed, points, now)
-            png = charts.video_dashboard(position, video, points, va, note, self.cfg.tz, now)
-            items.append((caption, png))
+            previous = points[-2][1] if len(points) >= 2 else None
+            png = card.video_card(
+                position, video, points, previous, views_since(points, 3600), views_since(points, 86400),
+                va, note, self.cfg.tz, now,
+            )
+            items.append((format_caption(position, video, now), png))
 
         header = format_header(stats, period, period_failed, prev.get("channel"), history, now)
         state = {
@@ -474,14 +420,14 @@ def dry_run(reporter: Reporter, cfg: Config) -> None:
     out.mkdir(exist_ok=True)
     print(report.header)
     for i, (caption, png) in enumerate(report.items, 1):
-        (out / f"video-{i}.png").write_bytes(png)
-        print("\n" + "-" * 40 + f"\n[chart: preview/video-{i}.png]\n{caption}")
+        (out / f"card-{i}.png").write_bytes(png)
+        print("\n" + "-" * 40 + f"\n[card: preview/card-{i}.png]\n{caption}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Keep a live YouTube report in a Telegram channel.")
     parser.add_argument("--once", action="store_true", help="update once and exit")
-    parser.add_argument("--dry-run", action="store_true", help="print the report and save charts to preview/, post nothing")
+    parser.add_argument("--dry-run", action="store_true", help="print the report and save the cards to preview/, post nothing")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
