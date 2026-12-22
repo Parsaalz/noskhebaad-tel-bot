@@ -1,4 +1,5 @@
-"""One Persian report card (PNG) per video: title, a table of live numbers, YouTube Analytics, charts.
+"""Persian report cards (PNG): one per video (live numbers, YouTube Analytics, charts) and one for the
+channel's audience (countries, devices, age and gender, search terms, impressions and click-through rate).
 
 Drawn with Pillow at twice the output size and scaled down, so edges stay smooth. Persian needs Pillow's
 raqm layout (HarfBuzz + FriBiDi); without it the letters would come out unjoined.
@@ -9,7 +10,7 @@ from __future__ import annotations
 import io
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -17,7 +18,7 @@ from PIL import Image, ImageDraw, ImageFont, features
 
 import charts
 import persian as fa
-from youtube import Video, VideoAnalytics
+from youtube import Audience, PeriodAnalytics, Reach, Video, VideoAnalytics
 
 log = logging.getLogger("ytbot")
 
@@ -60,8 +61,34 @@ TRAFFIC = {
 }
 
 
+COUNTRIES = {
+    "IR": "ایران", "DE": "آلمان", "US": "آمریکا", "NL": "هلند", "GB": "انگلیس", "CA": "کانادا", "FR": "فرانسه",
+    "TR": "ترکیه", "AE": "امارات", "SE": "سوئد", "AU": "استرالیا", "IT": "ایتالیا", "ES": "اسپانیا",
+    "AT": "اتریش", "CH": "سوئیس", "BE": "بلژیک", "DK": "دانمارک", "NO": "نروژ", "FI": "فنلاند",
+    "IQ": "عراق", "AF": "افغانستان", "TJ": "تاجیکستان", "IN": "هند", "PK": "پاکستان", "RU": "روسیه",
+    "JP": "ژاپن", "KR": "کره جنوبی", "CN": "چین", "SA": "عربستان", "QA": "قطر", "KW": "کویت", "OM": "عمان",
+    "BH": "بحرین", "AM": "ارمنستان", "AZ": "آذربایجان", "GE": "گرجستان", "BR": "برزیل", "MX": "مکزیک",
+    "IE": "ایرلند", "PL": "لهستان", "CZ": "چک", "HU": "مجارستان", "RO": "رومانی", "UA": "اوکراین",
+    "MY": "مالزی", "ID": "اندونزی", "SG": "سنگاپور", "TH": "تایلند", "NZ": "نیوزیلند", "PT": "پرتغال",
+    "GR": "یونان", "CY": "قبرس", "LU": "لوکزامبورگ", "UZ": "ازبکستان", "KZ": "قزاقستان", "TM": "ترکمنستان",
+    "LB": "لبنان", "SY": "سوریه", "JO": "اردن", "EG": "مصر", "ZA": "آفریقای جنوبی",
+}
+DEVICES = {
+    "MOBILE": "موبایل", "DESKTOP": "کامپیوتر", "TABLET": "تبلت", "TV": "تلویزیون",
+    "GAME_CONSOLE": "کنسول بازی", "UNKNOWN_PLATFORM": "نامشخص",
+}
+GENDERS = {"male": "مرد", "female": "زن", "user_specified": "سایر"}
+
+
 def traffic_name(source: str) -> str:
     return TRAFFIC.get(source, source.replace("_", " ").title())
+
+
+def age_name(group: str) -> str:
+    """age25-34 -> ۲۵ تا ۳۴ سال, age65- -> ۶۵+ سال"""
+    span = group.removeprefix("age")
+    low, _, high = span.partition("-")
+    return f"{fa.digits(low)} تا {fa.digits(high)} سال" if high else f"{fa.digits(low)}+ سال"
 
 
 _fonts: dict[tuple[int, bool], ImageFont.FreeTypeFont] = {}
@@ -160,23 +187,56 @@ def _note(c: Canvas, y: float, message: str) -> float:
     return y + 76
 
 
-def _traffic(c: Canvas, y: float, analytics: VideoAnalytics) -> float:
-    total = sum(v for _, v in analytics.traffic)
-    rows = list(analytics.traffic[:5])
-    rest = sum(v for _, v in analytics.traffic[5:])
-    if rest:
-        rows.append(("OTHER", rest))
-    label_w, row_h = 250, 46
-    bar_right = WIDTH - M - label_w
-    bar_room = bar_right - M - 110
-    biggest = max(v for _, v in rows)
-    for i, (source, views) in enumerate(rows):
+def _top(rows: list[tuple[str, float]], keep: int) -> list[tuple[str, float]]:
+    """The biggest `keep` rows, the rest folded into one "OTHER" row."""
+    rows = sorted(rows, key=lambda row: -row[1])
+    rest = sum(v for _, v in rows[keep:])
+    return rows[:keep] + ([("OTHER", rest)] if rest else [])
+
+
+def _bars(c: Canvas, y: float, rows: list[tuple[str, float]], right: float = WIDTH - M, width: float = WIDTH - 2 * M,
+          label_w: float = 250, counts: bool = True, percent_of: float | None = None) -> float:
+    """Labelled horizontal bars, right to left. rows: (Persian label, value). Shows each row's share of the
+    total (or of `percent_of`), plus the value itself when `counts`. Returns the y below the list."""
+    total = percent_of if percent_of is not None else sum(v for _, v in rows)
+    row_h = 46
+    bar_right = right - label_w
+    bar_room = width - label_w - (120 if counts else 70)
+    biggest = max((v for _, v in rows), default=0) or 1
+    for i, (label, value) in enumerate(rows):
         top = y + i * row_h
-        c.text(WIDTH - M, top + 8, traffic_name(source), 19)
-        length = max(6, bar_room * views / biggest)
+        c.text(right, top + 8, label, 19)
+        length = max(6, bar_room * value / biggest)
         c.box(bar_right - length, top + 8, bar_right, top + 34, SERIES, radius=6)
-        c.text(bar_right - length - 12, top + 8, f"{fa.pct(views / total)}  ({fa.num(views)})", 17, fill=MUTED)
+        share = fa.pct(value / total, 1 if value / total < 0.01 else 0) if total else ""
+        c.text(bar_right - length - 12, top + 8, f"{share}  ({fa.num(value)})" if counts else share, 17, fill=MUTED)
     return y + len(rows) * row_h
+
+
+def _traffic(c: Canvas, y: float, analytics: VideoAnalytics) -> float:
+    rows = [(traffic_name(source), views) for source, views in _top(analytics.traffic, 5)]
+    return _bars(c, y, rows)
+
+
+def _footer(c: Canvas, y: float, now: datetime) -> bytes:
+    y += 14
+    c.line(M, y, WIDTH - M, y)
+    y += 18
+    c.text(WIDTH - M, y, f"آخرین آپدیت: ساعت {fa.digits(f'{now:%H:%M}')}  |  {fa.jdate(now.date())}", 17, fill=MUTED)
+    c.text(M, y, "نسخه بعد", 17, bold=True, fill=MUTED, anchor="la")
+    return c.png(int(y + 48))
+
+
+def _reach_tiles(reach: Reach | None, through: date | None) -> list[Tile]:
+    if reach is None:
+        return [Tile("ایمپرشن تامبنیل", "…", "حدود ۲ روز دیگه میاد"), Tile("نرخ کلیک (CTR)", "…", "حدود ۲ روز دیگه میاد")]
+    until = f"تا {fa.jdate(through)}" if through else ""
+    ctr = "—" if reach.ctr is None else fa.pct(reach.ctr, 1)
+    return [Tile("ایمپرشن تامبنیل", fa.num(reach.impressions), until), Tile("نرخ کلیک (CTR)", ctr, until)]
+
+
+def _share_note(part: int | None, whole: int, of: str) -> str:
+    return f"{fa.pct(part / whole)} {of}" if part is not None and whole else ""
 
 
 def video_card(
@@ -188,10 +248,13 @@ def video_card(
     views_day: int | None,
     analytics: VideoAnalytics | None,
     analytics_note: str,
+    reach: Reach | None,
+    reach_through: date | None,
     tz: ZoneInfo,
     now: datetime,
 ) -> bytes:
-    """points: (unix time, views) snapshots the bot recorded. analytics_note: why analytics is missing, if it is."""
+    """points: (unix time, views) snapshots the bot recorded. analytics_note: why analytics is missing, if it is.
+    reach: this video's thumbnail impressions so far (None before the Reporting API has any)."""
     c = Canvas()
     y = 44.0
 
@@ -247,10 +310,14 @@ def video_card(
             Tile("زمان تماشا", fa.watch_time(analytics.minutes_watched)),
             Tile("میانگین هر بازدید", fa.clock(analytics.avg_view_duration)),
             Tile("درصد دیده‌شده", "—" if analytics.avg_view_percent is None else fa.pct(analytics.avg_view_percent / 100)),
+            Tile("بازدید درگیر", "—" if analytics.engaged_views is None else fa.num(analytics.engaged_views),
+                 _share_note(analytics.engaged_views, analytics.views, f"از {fa.num(analytics.views)} بازدید")),
+            Tile("بازدید مشترک‌ها", "—" if analytics.subscribed_views is None else fa.num(analytics.subscribed_views),
+                 _share_note(analytics.subscribed_views, analytics.views, "از کل بازدید")),
             Tile("مشترک جدید", fa.num(analytics.subs_gained),
                  f"لغو اشتراک: {fa.num(analytics.subs_lost)}" if analytics.subs_lost else ""),
+            *_reach_tiles(reach, reach_through),
             Tile("اشتراک‌گذاری", fa.num(analytics.shares)),
-            Tile("بازدید (آنالیتیکس)", fa.num(analytics.views)),
         ]
         y = _tiles(c, y, tiles) + 36
 
@@ -275,9 +342,95 @@ def video_card(
         y = _note(c, y, analytics_note)
         y += 16
 
-    y += 14
+    return _footer(c, y, now)
+
+
+def audience_card(
+    audience: Audience | None,
+    period: PeriodAnalytics | None,
+    reach: Reach | None,
+    reach_through: date | None,
+    note: str,
+    tz: ZoneInfo,
+    now: datetime,
+) -> bytes:
+    """The channel's audience over the analytics period. note: shown when there is no audience data."""
+    c = Canvas()
+    y = 44.0
+    c.box(WIDTH - M - 52, y, WIDTH - M, y + 52, SERIES, radius=26)
+    for i, h in enumerate((12, 20, 28)):  # a small rising-bars mark, like the channel photo
+        x0 = WIDTH - M - 38 + i * 9
+        c.box(x0, y + 40 - h, x0 + 6, y + 40, SURFACE, radius=2)
+    days = audience.days if audience else (period.days if period else 28)
+    c.text(WIDTH - M - 70, y + 4, "مخاطب‌های کانال", 30, bold=True)
+    y += 52 + 12
+    c.text(WIDTH - M, y, f"{fa.num(days)} روز اخیر، از آنالیتیکس یوتیوب (حدود ۲ روز عقب‌تر از الان)", 19, fill=MUTED)
+    y += 30 + 26
     c.line(M, y, WIDTH - M, y)
-    y += 18
-    c.text(WIDTH - M, y, f"آخرین آپدیت: ساعت {fa.digits(f'{now:%H:%M}')}  |  {fa.jdate(now.date())}", 17, fill=MUTED)
-    c.text(M, y, "نسخه بعد", 17, bold=True, fill=MUTED, anchor="la")
-    return c.png(int(y + 48))
+    y += 30
+
+    if audience is None or period is None:
+        y = _note(c, y, note) + 16
+        return _footer(c, y, now)
+
+    views = period.views
+    sub, unsub = audience.subscribed_views, audience.unsubscribed_views
+    y = _heading(c, y, "دیده‌شدن و جذب")
+    tiles = [
+        *_reach_tiles(reach, reach_through),
+        Tile("بازدید درگیر", "—" if period.engaged_views is None else fa.num(period.engaged_views),
+             _share_note(period.engaged_views, views, f"از {fa.num(views)} بازدید")),
+    ]
+    y = _tiles(c, y, tiles) + 36
+
+    if sub is not None and (sub + unsub):
+        y = _heading(c, y, "مشترک یا غیرمشترک", "بازدیدها")
+        whole = sub + unsub
+        bar_w = WIDTH - 2 * M
+        sub_w = max(8, bar_w * sub / whole) if sub else 0
+        c.box(M, y, WIDTH - M, y + 40, SERIES_SOFT, radius=10)
+        if sub:
+            c.box(WIDTH - M - sub_w, y, WIDTH - M, y + 40, SERIES, radius=10)
+        y += 40 + 14
+        c.text(WIDTH - M, y, f"مشترک‌ها: {fa.pct(sub / whole)}  ({fa.num(sub)})", 19, bold=True, fill=SERIES)
+        c.text(M, y, f"غیرمشترک‌ها: {fa.pct(unsub / whole)}  ({fa.num(unsub)})", 19, fill=MUTED, anchor="la")
+        y += 34 + 30
+
+    half = (WIDTH - 2 * M - 48) / 2
+    left_right = M + half
+    if audience.countries or audience.devices:
+        top = y
+        c.text(WIDTH - M, top, "کشورها", 22, bold=True)
+        c.text(left_right, top, "دستگاه", 22, bold=True)
+        top += 46
+        countries = [(COUNTRIES.get(code, code) if code != "OTHER" else "بقیه", v) for code, v in _top(audience.countries, 5)]
+        devices = [(DEVICES.get(kind, kind) if kind != "OTHER" else "بقیه", v) for kind, v in _top(audience.devices, 5)]
+        end_right = _bars(c, top, countries, WIDTH - M, half, label_w=140) if countries else top
+        end_left = _bars(c, top, devices, left_right, half, label_w=140) if devices else top
+        y = max(end_right, end_left) + 30
+
+    if audience.age_gender or audience.search_terms:
+        top = y
+        c.text(WIDTH - M, top, "سن و جنسیت", 22, bold=True)
+        c.text(left_right, top, "کلمه‌هایی که سرچ کردن", 22, bold=True)
+        top += 46
+        end_right = end_left = top
+        if audience.age_gender:
+            rows = [(f"{GENDERS.get(g, g)}، {age_name(a)}", p) for a, g, p in audience.age_gender[:5]]
+            end_right = _bars(c, top, rows, WIDTH - M, half, label_w=190, counts=False, percent_of=100)
+        else:
+            c.text(WIDTH - M, top + 8, "یوتیوب هنوز به اندازه‌ی کافی داده نداره", 18, fill=MUTED)
+            end_right = top + 46
+        if audience.search_terms:
+            for i, (term, v) in enumerate(audience.search_terms[:6]):
+                row = top + i * 46
+                c.box(M, row, left_right, row + 38, TILE, radius=10)
+                c.text(left_right - 16, row + 8, fa.title(term, 34, emoji=False), 18)
+                c.text(M + 16, row + 8, f"{fa.num(v)} بازدید", 17, fill=MUTED, anchor="la")
+            end_left = top + min(6, len(audience.search_terms)) * 46
+        else:
+            c.text(left_right, top + 8, "هنوز کسی از سرچ یوتیوب نرسیده", 18, fill=MUTED)
+            end_left = top + 46
+        y = max(end_right, end_left) + 20
+
+    return _footer(c, y, now)

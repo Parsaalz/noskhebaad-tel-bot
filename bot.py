@@ -1,5 +1,6 @@
 """Keeps a live YouTube report in a Telegram channel:
-one overview message, plus one Persian report card (numbers table + charts) for each of the latest uploads.
+one overview message, one Persian report card (numbers table + charts) for each of the latest uploads,
+and one card about the channel's audience.
 
     python bot.py            # update every INTERVAL_MINUTES (default 5)
     python bot.py --once     # update once and exit (this is what GitHub Actions runs)
@@ -15,7 +16,7 @@ import logging
 import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -26,14 +27,17 @@ from dotenv import load_dotenv
 import card
 import persian as fa
 from youtube import (
+    Audience,
     ChannelStats,
     GoogleAuth,
     PeriodAnalytics,
+    Reach,
     Video,
-    VideoAnalytics,
     YouTubeAnalytics,
     YouTubeData,
     YouTubeError,
+    YouTubeReach,
+    reach_totals,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -42,6 +46,7 @@ log = logging.getLogger("ytbot")
 NOTE_NO_AUTH = "برای آنالیتیکس یه بار ورود با گوگل لازمه (auth.py)."
 NOTE_FAILED = "آنالیتیکس یوتیوب این دفعه جواب نداد؛ آپدیت بعدی دوباره امتحان می‌شه."
 NOTE_NOT_READY = "یوتیوب آنالیتیکس رو حدود ۲ روز بعد از انتشار آماده می‌کنه."
+AUDIENCE_EVERY = 3600  # seconds between audience queries; YouTube updates those numbers once a day
 
 
 # ------------------------------------------------------------------ config
@@ -216,6 +221,8 @@ def format_header(
     prev_channel: dict | None,
     history: dict[str, list[tuple[int, int]]],
     now: datetime,
+    reach: Reach | None = None,
+    audience: bool = False,
 ) -> str:
     esc = html.escape
     prev = prev_channel or {}
@@ -243,6 +250,11 @@ def format_header(
             f"👁 بازدید: <b>{fa.num(period.views)}</b>",
             f"⏳ زمان تماشا: <b>{fa.watch_time(period.minutes_watched)}</b>",
             f"⌛ میانگین هر بازدید: <b>{fa.clock(period.avg_view_duration)}</b>",
+            *([f"🎯 بازدید درگیر: <b>{fa.num(period.engaged_views)}</b>"
+               + (f"  ({fa.pct(period.engaged_views / period.views)})" if period.views else "")]
+              if period.engaged_views is not None else []),
+            *([f"🖼 ایمپرشن تامبنیل: <b>{fa.num(reach.impressions)}</b>",
+               f"🖱 نرخ کلیک (CTR): <b>{fa.pct(reach.ctr, 1)}</b>"] if reach and reach.ctr is not None else []),
             f"➕ مشترک جدید: <b>{fa.num(period.subs_gained)}</b>{lost}",
             f"👍 لایک: <b>{fa.num(period.likes)}</b>",
             f"💬 کامنت: <b>{fa.num(period.comments)}</b>",
@@ -262,10 +274,16 @@ def format_header(
         ]
 
     if stats.recent:
-        lines += ["", f"👇 کارت {fa.num(len(stats.recent))} ویدیوی آخر، با جدول و نمودار، در پیام‌های بعدی"]
+        more = " و کارت مخاطب‌ها (کشور، دستگاه، سن، سرچ‌ها)" if audience else ""
+        lines += ["", f"👇 کارت {fa.num(len(stats.recent))} ویدیوی آخر{more}، با جدول و نمودار، در پیام‌های بعدی"]
     if any(deltas):
         lines.append("<i>▲ یعنی افزایش نسبت به آپدیت قبلی</i>")
     return "\n".join(lines)
+
+
+def format_audience_caption(audience: Audience | None) -> str:
+    days = f"{fa.num(audience.days)} روز اخیر" if audience else "آنالیتیکس یوتیوب"
+    return f"👥 <b>مخاطب‌های کانال</b>\n{days}  |  کشور، دستگاه، سن و جنسیت، سرچ‌ها، ایمپرشن و CTR"
 
 
 def format_caption(position: int, video: Video, now: datetime) -> str:
@@ -301,7 +319,8 @@ def save_state(path: Path, state: dict) -> None:
 @dataclass
 class Report:
     header: str
-    items: list[tuple[str, bytes]]  # (caption, chart png) per video
+    items: list[tuple[str, bytes]]  # (caption, card png) per video
+    audience: tuple[str, bytes] | None  # (caption, card png); None without a Google sign-in
     state: dict  # numbers to compare against next time
 
 
@@ -311,6 +330,7 @@ class Reporter:
         auth = GoogleAuth.from_json(http, cfg.google_token) if cfg.google_token else None
         self.youtube = YouTubeData(http, auth, cfg.youtube_api_key, cfg.youtube_channel_id)
         self.analytics = YouTubeAnalytics(http, auth) if auth else None
+        self.reach = YouTubeReach(http, auth) if auth else None
         self.telegram = Telegram(http, cfg.telegram_token, cfg.telegram_chat_id) if cfg.telegram_token else None
 
     def build(self, prev: dict) -> Report:
@@ -333,6 +353,14 @@ class Reporter:
                 log.warning("channel analytics failed: %s", exc)
                 period_failed = True
 
+        reach_state = prev.get("reach")
+        if self.reach:
+            try:
+                reach_state = self.reach.update(reach_state, now_ts)
+            except (YouTubeError, httpx.HTTPError, ValueError, KeyError) as exc:
+                log.warning("impressions (YouTube Reporting API) unavailable: %s", exc)
+        audience, audience_state = self._audience(prev.get("audience") or {}, now_ts)
+
         items = []
         for position, video in enumerate(stats.recent, 1):
             va, note = None, NOTE_NO_AUTH
@@ -345,18 +373,41 @@ class Reporter:
                     note = NOTE_FAILED
             points = history[video.id]
             previous = points[-2][1] if len(points) >= 2 else None
+            video_reach, video_reach_through = reach_totals(reach_state, video.id)
             png = card.video_card(
                 position, video, points, previous, views_since(points, 3600), views_since(points, 86400),
-                va, note, self.cfg.tz, now,
+                va, note, video_reach, video_reach_through, self.cfg.tz, now,
             )
             items.append((format_caption(position, video, now), png))
 
-        header = format_header(stats, period, period_failed, prev.get("channel"), history, now)
+        channel_reach, channel_reach_through = reach_totals(reach_state, None, self.cfg.analytics_days)
+        audience_item = None
+        if self.analytics:
+            note = NOTE_FAILED if audience is None or period is None else ""
+            png = card.audience_card(audience, period, channel_reach, channel_reach_through, note, self.cfg.tz, now)
+            audience_item = (format_audience_caption(audience), png)
+
+        header = format_header(stats, period, period_failed, prev.get("channel"), history, now,
+                               channel_reach, audience=audience_item is not None)
         state = {
             "channel": {"subscribers": stats.subscribers, "views": stats.views, "videos": stats.videos},
             "history": {vid: [list(p) for p in pts] for vid, pts in history.items()},
+            "reach": reach_state,
+            "audience": audience_state,
         }
-        return Report(header, items, state)
+        return Report(header, items, audience_item, state)
+
+    def _audience(self, cached: dict, now_ts: int) -> tuple[Audience | None, dict]:
+        """Audience numbers, asked from YouTube at most once an hour; between asks the saved copy is used."""
+        saved = Audience(**cached["data"]) if cached.get("data") else None
+        if not self.analytics or (saved and now_ts - cached.get("fetched", 0) < AUDIENCE_EVERY):
+            return saved, cached
+        try:
+            fresh = self.analytics.audience(self.cfg.analytics_days)
+        except (YouTubeError, httpx.HTTPError) as exc:
+            log.warning("audience analytics failed: %s", exc)
+            return saved, cached
+        return fresh, {"fetched": now_ts, "data": asdict(fresh)}
 
     def _upsert(self, message_id: int | None, text: str, png: bytes | None = None) -> int:
         """Edit the message if there is one, otherwise (or if it was deleted) post a new one."""
@@ -380,7 +431,8 @@ class Reporter:
         report = self.build(prev)
         edit = self.cfg.post_mode == "edit"
         ids = list(prev.get("slot_ids") or []) if edit else []
-        state = {**report.state, "header_id": prev.get("header_id") if edit else None, "slot_ids": ids}
+        state = {**report.state, "header_id": prev.get("header_id") if edit else None, "slot_ids": ids,
+                 "audience_id": prev.get("audience_id") if edit else None}
         try:
             state["header_id"] = self._upsert(state["header_id"], report.header)
             for i, (caption, png) in enumerate(report.items):
@@ -389,9 +441,11 @@ class Reporter:
                     ids[i] = new_id
                 else:
                     ids.append(new_id)
+            if report.audience:
+                state["audience_id"] = self._upsert(state["audience_id"], *report.audience)
         finally:
             save_state(self.cfg.state_file, state)  # even after a failure, so posted messages get edited next time
-        log.info("report updated (header %s, videos %s)", state["header_id"], ids)
+        log.info("report updated (header %s, videos %s, audience %s)", state["header_id"], ids, state["audience_id"])
 
 
 # -------------------------------------------------------------------- main
@@ -422,6 +476,10 @@ def dry_run(reporter: Reporter, cfg: Config) -> None:
     for i, (caption, png) in enumerate(report.items, 1):
         (out / f"card-{i}.png").write_bytes(png)
         print("\n" + "-" * 40 + f"\n[card: preview/card-{i}.png]\n{caption}")
+    if report.audience:
+        caption, png = report.audience
+        (out / "audience.png").write_bytes(png)
+        print("\n" + "-" * 40 + f"\n[card: preview/audience.png]\n{caption}")
 
 
 def main() -> None:

@@ -1,7 +1,10 @@
-"""YouTube Data API v3 (channel and video numbers) and YouTube Analytics API v2 (owner-only numbers), over plain HTTPS."""
+"""YouTube Data API v3 (channel and video numbers), YouTube Analytics API v2 (owner-only numbers) and the
+YouTube Reporting API (thumbnail impressions and click-through rate), over plain HTTPS."""
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import logging
 import re
@@ -14,6 +17,8 @@ import httpx
 
 DATA_API = "https://www.googleapis.com/youtube/v3"
 ANALYTICS_API = "https://youtubeanalytics.googleapis.com/v2/reports"
+REPORTING_API = "https://youtubereporting.googleapis.com/v1"
+REACH_REPORT = "channel_reach_basic_a1"  # impressions and CTR per video per day
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 
 # YouTube Analytics counts days in Pacific time.
@@ -60,6 +65,20 @@ class PeriodAnalytics:
     likes: int
     comments: int
     shares: int
+    engaged_views: int | None = None
+
+
+@dataclass
+class Audience:
+    """Who watched the channel over the last `days` days."""
+
+    days: int
+    subscribed_views: int | None = None
+    unsubscribed_views: int | None = None
+    countries: list[tuple[str, int]] = field(default_factory=list)  # (ISO code, views), biggest first
+    devices: list[tuple[str, int]] = field(default_factory=list)  # (deviceType, views)
+    age_gender: list[tuple[str, str, float]] = field(default_factory=list)  # (ageGroup, gender, % of viewers)
+    search_terms: list[tuple[str, int]] = field(default_factory=list)  # (YouTube search term, views)
 
 
 @dataclass
@@ -75,6 +94,8 @@ class VideoAnalytics:
     daily: list[tuple[date, int]] = field(default_factory=list)  # views per day, at most the last 28 days
     retention: list[tuple[float, float]] = field(default_factory=list)  # (position 0-1, viewers still watching 0-1+)
     traffic: list[tuple[str, int]] = field(default_factory=list)  # (source type, views), biggest first
+    engaged_views: int | None = None
+    subscribed_views: int | None = None  # views by people subscribed to the channel
 
 
 def _json(resp: httpx.Response) -> dict:
@@ -262,7 +283,7 @@ class YouTubeAnalytics:
         rows = self._report(
             startDate=(end - timedelta(days=days - 1)).isoformat(),
             endDate=end.isoformat(),
-            metrics="views,estimatedMinutesWatched,averageViewDuration,subscribersGained,subscribersLost,likes,comments,shares",
+            metrics="views,estimatedMinutesWatched,averageViewDuration,subscribersGained,subscribersLost,likes,comments,shares,engagedViews",
         )
         row = rows[0] if rows else {}
 
@@ -279,7 +300,46 @@ class YouTubeAnalytics:
             likes=metric("likes"),
             comments=metric("comments"),
             shares=metric("shares"),
+            engaged_views=metric("engagedViews"),
         )
+
+    def audience(self, days: int) -> Audience:
+        """Country, device, age/gender, subscribed status and search terms. Each part is optional."""
+        end = datetime.now(PACIFIC).date()
+        span = {"startDate": (end - timedelta(days=days - 1)).isoformat(), "endDate": end.isoformat()}
+        result = Audience(days=days)
+        failed = []
+
+        def part(name: str, **params) -> list[dict]:
+            try:
+                return self._report(**span, **params)
+            except YouTubeError as exc:
+                log.warning("audience %s unavailable: %s", name, exc)
+                failed.append(name)
+                return []
+
+        status = {r["subscribedStatus"]: int(r.get("views") or 0)
+                  for r in part("subscribed status", dimensions="subscribedStatus", metrics="views")}
+        if status:
+            result.subscribed_views = status.get("SUBSCRIBED", 0)
+            result.unsubscribed_views = status.get("UNSUBSCRIBED", 0)
+        result.countries = [(r["country"], int(r.get("views") or 0))
+                            for r in part("countries", dimensions="country", metrics="views", sort="-views", maxResults=25)]
+        result.devices = [(r["deviceType"], int(r.get("views") or 0))
+                          for r in part("devices", dimensions="deviceType", metrics="views", sort="-views")]
+        result.age_gender = sorted(
+            ((r["ageGroup"], r["gender"], float(r.get("viewerPercentage") or 0))
+             for r in part("age and gender", dimensions="ageGroup,gender", metrics="viewerPercentage")),
+            key=lambda row: -row[2],
+        )
+        result.search_terms = [
+            (r["insightTrafficSourceDetail"], int(r.get("views") or 0))
+            for r in part("search terms", dimensions="insightTrafficSourceDetail", metrics="views", sort="-views",
+                          filters="insightTrafficSourceType==YT_SEARCH", maxResults=10)
+        ]
+        if len(failed) == 5:
+            raise YouTubeError("every audience query failed")
+        return result
 
     def video(self, video: Video) -> VideoAnalytics:
         span = {
@@ -290,7 +350,7 @@ class YouTubeAnalytics:
         days = self._report(
             **span,
             dimensions="day",
-            metrics="views,estimatedMinutesWatched,averageViewPercentage,subscribersGained,subscribersLost,shares",
+            metrics="views,estimatedMinutesWatched,averageViewPercentage,subscribersGained,subscribersLost,shares,engagedViews",
             sort="day",
         )
         views = sum(int(r.get("views") or 0) for r in days)
@@ -306,6 +366,7 @@ class YouTubeAnalytics:
             shares=sum(int(r.get("shares") or 0) for r in days),
             through=date.fromisoformat(days[-1]["day"]) if days else None,
             daily=[(date.fromisoformat(r["day"]), int(r.get("views") or 0)) for r in days[-28:]],
+            engaged_views=sum(int(r.get("engagedViews") or 0) for r in days),
         )
 
         # These two are often empty or refused for very new videos; the report goes on without them.
@@ -319,4 +380,120 @@ class YouTubeAnalytics:
             result.traffic = [(r["insightTrafficSourceType"], int(r.get("views") or 0)) for r in rows]
         except YouTubeError as exc:
             log.warning("traffic sources for %s unavailable: %s", video.id, exc)
+        try:
+            rows = self._report(**span, dimensions="subscribedStatus", metrics="views")
+            if rows:
+                result.subscribed_views = sum(int(r.get("views") or 0) for r in rows if r["subscribedStatus"] == "SUBSCRIBED")
+        except YouTubeError as exc:
+            log.warning("subscribed status for %s unavailable: %s", video.id, exc)
         return result
+
+
+@dataclass
+class Reach:
+    impressions: int
+    clicks: float  # impressions x click-through rate
+
+    @property
+    def ctr(self) -> float | None:
+        return self.clicks / self.impressions if self.impressions else None
+
+
+class YouTubeReach:
+    """Thumbnail impressions and click-through rate, which only the YouTube Reporting API has.
+
+    YouTube writes one CSV per day for a reporting job, about 2 days late (and, for a new job, the 30 days
+    before it too). The bot reads each file once and keeps the numbers in its state:
+        {"job": id, "checked": unix time, "days": {"YYYY-MM-DD": {"created": time, "videos": {id: [impr, clicks]}}}}
+    """
+
+    CHECK_EVERY = 3600  # seconds; new files come once a day
+    KEEP_DAYS = 90
+
+    def __init__(self, http: httpx.Client, auth: GoogleAuth):
+        self.http = http
+        self.auth = auth
+
+    def _call(self, method: str, url: str, **kwargs) -> dict:
+        resp = self.http.request(method, url, headers=self.auth.headers(), **kwargs)
+        if resp.status_code == 401:
+            self.auth.forget()
+        return _json(resp)
+
+    def ensure_job(self, job_id: str | None) -> str:
+        """The id of this channel's reach job, creating the job the first time."""
+        if job_id:
+            return job_id
+        for job in self._call("GET", f"{REPORTING_API}/jobs").get("jobs", []):
+            if job.get("reportTypeId") == REACH_REPORT:
+                return job["id"]
+        job = self._call("POST", f"{REPORTING_API}/jobs", json={"reportTypeId": REACH_REPORT, "name": "Telegram report bot"})
+        log.info("created YouTube reporting job %s (first numbers in about 2 days)", job["id"])
+        return job["id"]
+
+    def update(self, saved: dict | None, now: float) -> dict:
+        """Read any new daily files into the saved numbers. Returns the new state for "reach"."""
+        state = {"job": None, "checked": 0, "days": {}, **(saved or {})}
+        if now - state["checked"] < self.CHECK_EVERY:
+            return state
+        state["job"] = self.ensure_job(state["job"])
+        reports, token = [], None
+        try:
+            while True:
+                page = self._call("GET", f"{REPORTING_API}/jobs/{state['job']}/reports",
+                                  params={"pageToken": token} if token else None)
+                reports += page.get("reports", [])
+                token = page.get("nextPageToken")
+                if not token:
+                    break
+        except YouTubeError as exc:
+            if "HTTP 404" not in str(exc):
+                raise
+            log.warning("YouTube reporting job %s is gone; a new one is made next time", state["job"])
+            return {**state, "job": None, "checked": 0}
+        days = state["days"]
+        for report in sorted(reports, key=lambda r: r["createTime"]):
+            start = datetime.fromisoformat(report["startTime"].replace("Z", "+00:00"))
+            day = start.astimezone(PACIFIC).date().isoformat()
+            if day in days and days[day]["created"] >= report["createTime"]:
+                continue  # already read this file (or a newer one for the same day)
+            days[day] = {"created": report["createTime"], "videos": self._download(report["downloadUrl"])}
+        cutoff = (datetime.now(PACIFIC).date() - timedelta(days=self.KEEP_DAYS)).isoformat()
+        state["days"] = {d: v for d, v in sorted(days.items()) if d >= cutoff}
+        state["checked"] = now
+        return state
+
+    def _download(self, url: str) -> dict[str, list[float]]:
+        resp = self.http.get(url, headers=self.auth.headers(), timeout=60)
+        if resp.status_code != 200:
+            raise YouTubeError(f"HTTP {resp.status_code} downloading a reach report")
+        rows = list(csv.DictReader(io.StringIO(resp.text)))
+        # CTR is documented as clicks / impressions (a fraction); read it as a percentage if any value is over 1.
+        ctrs = [float(r.get("video_thumbnail_impressions_ctr") or 0) for r in rows]
+        scale = 100 if any(c > 1 for c in ctrs) else 1
+        videos: dict[str, list[float]] = {}
+        for row, ctr in zip(rows, ctrs):
+            impressions = int(float(row.get("video_thumbnail_impressions") or 0))
+            total = videos.setdefault(row["video_id"], [0, 0.0])
+            total[0] += impressions
+            total[1] += impressions * ctr / scale
+        return videos
+
+
+def reach_totals(state: dict | None, video_id: str | None = None, days: int | None = None) -> tuple[Reach | None, date | None]:
+    """Impressions and clicks summed from the saved daily numbers: one video (or all), the last `days` days (or all).
+    Also returns the last day there is a file for. (None, None) until the first file arrives."""
+    saved = (state or {}).get("days") or {}
+    if not saved:
+        return None, None
+    last = max(saved)
+    first = (date.fromisoformat(last) - timedelta(days=days - 1)).isoformat() if days else ""
+    impressions, clicks = 0, 0.0
+    for day, data in saved.items():
+        if day < first:
+            continue
+        for vid, (impr, clk) in data["videos"].items():
+            if video_id is None or vid == video_id:
+                impressions += impr
+                clicks += clk
+    return Reach(impressions, clicks), date.fromisoformat(last)
